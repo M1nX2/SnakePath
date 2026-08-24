@@ -206,6 +206,7 @@
       <div class="header-actions">
         <button id="pause" class="pause" type="button" aria-label="Поставить игру на паузу" title="Пауза (Esc)">II</button>
         <div class="level" aria-live="polite">Уровень<strong id="level">1</strong></div>
+        <div class="level" aria-live="polite">Яблоки<strong id="progress">0 / 5</strong></div>
         <div class="score" aria-live="polite">Счёт<strong id="score">0</strong></div>
       </div>
     </header>
@@ -235,21 +236,17 @@
             const canvas = document.querySelector('#board');
       const boardWrap = document.querySelector('.board-wrap');
       const context = canvas.getContext('2d');
-      const scoreElement = document.querySelector('#score');
+            const scoreElement = document.querySelector('#score');
       const levelElement = document.querySelector('#level');
+      const progressElement = document.querySelector('#progress');
       const message = document.querySelector('#message');
       const messageText = document.querySelector('#message-text');
       const restartButton = document.querySelector('#restart');
       const resumeButton = document.querySelector('#resume');
       const pauseButton = document.querySelector('#pause');
-            const size = 24;
+                  const size = 24;
       const speed = 115;
       const coyoteTime = 100;
-      const levels = [
-        { number: 1, name: 'Квадрат', type: 'rectangle', width: 20, height: 20, target: 5 },
-        { number: 2, name: 'Широкое поле', type: 'rectangle', width: 28, height: 16, target: 7 },
-        { number: 3, name: 'Ромб', type: 'diamond', width: 24, height: 24, target: 9 }
-      ];
       const vectors = {
         up: { x: 0, y: -1 },
         down: { x: 0, y: 1 },
@@ -277,20 +274,200 @@
       let coyoteTimer;
       let running;
       let gameOver;
-      let coyoteActive;
+            let coyoteActive;
       let coyotePaused;
+      let awaitingLevel;
+
+                        function addCell(playable, x, y) {
+        playable.add(x + ',' + y);
+      }
+
+            function addRoom(playable, room) {
+        if (room.shape === 'circle') {
+          const centerX = room.x + (room.width - 1) / 2;
+          const centerY = room.y + (room.height - 1) / 2;
+          const radiusX = room.width / 2;
+          const radiusY = room.height / 2;
+          for (let y = room.y; y < room.y + room.height; y += 1) {
+            for (let x = room.x; x < room.x + room.width; x += 1) {
+              const distance = ((x - centerX) / radiusX) ** 2 + ((y - centerY) / radiusY) ** 2;
+              if (distance <= 1) addCell(playable, x, y);
+            }
+          }
+          return;
+        }
+
+        for (let y = room.y; y < room.y + room.height; y += 1) {
+          for (let x = room.x; x < room.x + room.width; x += 1) addCell(playable, x, y);
+        }
+        for (const bend of room.bends) {
+          const isHorizontal = bend.side === 'top' || bend.side === 'bottom';
+          const startX = isHorizontal ? room.x + bend.offset : bend.side === 'left' ? room.x - 2 : room.x + room.width;
+          const startY = isHorizontal ? bend.side === 'top' ? room.y - 2 : room.y + room.height : room.y + bend.offset;
+          for (let row = 0; row < 2; row += 1) {
+            for (let column = 0; column < 2; column += 1) {
+              const x = startX + column;
+              const y = startY + row;
+              if (bend.direction === 'out') addCell(playable, x, y);
+              else playable.delete(x + ',' + y);
+            }
+          }
+        }
+      }
+
+            function roomsOverlap(first, second) {
+        return first.x - 4 < second.x + second.width
+          && first.x + first.width + 4 > second.x
+          && first.y - 4 < second.y + second.height
+          && first.y + first.height + 4 > second.y;
+      }
+
+      function createStartRoom(random, width, height) {
+        const roomWidth = 12 + Math.floor(random() * (Math.min(16, width - 6) - 11));
+        const roomHeight = 12 + Math.floor(random() * (Math.min(16, height - 6) - 11));
+        return {
+          width: roomWidth,
+          height: roomHeight,
+          x: 3 + Math.floor(random() * (width - roomWidth - 6)),
+          y: 3 + Math.floor(random() * (height - roomHeight - 6)),
+          shape: 'rectangle',
+          bends: []
+        };
+      }
+
+      function createRoom(random, width, height) {
+        const roomWidth = 6 + Math.floor(random() * 5);
+        const roomHeight = 6 + Math.floor(random() * 5);
+        const shape = random() < 0.45 ? 'circle' : 'rectangle';
+        const bends = [];
+        if (shape === 'rectangle') {
+          const bendCount = 1 + Math.floor(random() * 3);
+          const sides = ['top', 'right', 'bottom', 'left'];
+          for (let index = 0; index < bendCount; index += 1) {
+            const side = sides[Math.floor(random() * sides.length)];
+            bends.push({
+              side,
+              direction: random() < 0.5 ? 'in' : 'out',
+              offset: 2 + Math.floor(random() * ((side === 'top' || side === 'bottom' ? roomWidth : roomHeight) - 5))
+            });
+          }
+        }
+        return {
+          width: roomWidth,
+          height: roomHeight,
+          x: 3 + Math.floor(random() * (width - roomWidth - 6)),
+          y: 3 + Math.floor(random() * (height - roomHeight - 6)),
+          shape,
+          bends
+        };
+      }
+
+      function addCorridor(playable, from, to, horizontalFirst) {
+        const addHorizontal = (startX, endX, y) => {
+          for (let x = Math.min(startX, endX); x <= Math.max(startX, endX); x += 1) {
+            addCell(playable, x, y);
+            addCell(playable, x, y + 1);
+          }
+        };
+        const addVertical = (x, startY, endY) => {
+          for (let y = Math.min(startY, endY); y <= Math.max(startY, endY); y += 1) {
+            addCell(playable, x, y);
+            addCell(playable, x + 1, y);
+          }
+        };
+
+        if (horizontalFirst) {
+          addHorizontal(from.x, to.x, from.y);
+          addVertical(to.x, from.y, to.y);
+        } else {
+          addVertical(from.x, from.y, to.y);
+          addHorizontal(from.x, to.x, to.y);
+        }
+      }
+
+      function removeSingleCellNooks(playable, protectedRoom) {
+        let removed = true;
+        while (removed) {
+          removed = false;
+          for (const key of [...playable]) {
+            const [x, y] = key.split(',').map(Number);
+            if (protectedRoom
+              && x >= protectedRoom.x && x < protectedRoom.x + protectedRoom.width
+              && y >= protectedRoom.y && y < protectedRoom.y + protectedRoom.height) continue;
+            const neighbors = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+              .filter(([offsetX, offsetY]) => playable.has((x + offsetX) + ',' + (y + offsetY)));
+            if (neighbors.length < 2) {
+              playable.delete(key);
+              removed = true;
+            }
+          }
+        }
+      }
+
+      function generateLevel(levelNumber) {
+        const random = Math.random;
+        const difficulty = Math.min(1, (levelNumber - 1) / 20);
+        const width = Math.max(22, 32 - Math.floor(difficulty * 8) + Math.floor(random() * 3));
+        const height = Math.max(18, 25 - Math.floor(difficulty * 5) + Math.floor(random() * 3));
+        const roomCount = 3 + Math.min(3, Math.floor(levelNumber / 4)) + Math.floor(random() * 2);
+                const playable = new Set();
+        const startRoom = createStartRoom(random, width, height);
+        const rooms = [startRoom];
+
+        for (let attempt = 0; rooms.length < roomCount && attempt < 120; attempt += 1) {
+          const room = createRoom(random, width, height);
+          if (!rooms.some(existing => roomsOverlap(room, existing))) rooms.push(room);
+        }
+
+        for (const room of rooms) addRoom(playable, room);
+        const connected = [rooms.shift()];
+        while (rooms.length) {
+          const room = rooms.splice(Math.floor(random() * rooms.length), 1)[0];
+          const connection = connected[Math.floor(random() * connected.length)];
+          const from = { x: connection.x + Math.floor(connection.width / 2), y: connection.y + Math.floor(connection.height / 2) };
+          const to = { x: room.x + Math.floor(room.width / 2), y: room.y + Math.floor(room.height / 2) };
+          addCorridor(playable, from, to, random() < 0.5);
+          connected.push(room);
+        }
+
+        const extraConnections = Math.floor(random() * (1 + Math.floor(difficulty * 3)));
+        for (let index = 0; index < extraConnections && connected.length > 2; index += 1) {
+          const from = connected[Math.floor(random() * connected.length)];
+          let to = from;
+          while (to === from) to = connected[Math.floor(random() * connected.length)];
+          addCorridor(
+            playable,
+            { x: from.x + Math.floor(from.width / 2), y: from.y + Math.floor(from.height / 2) },
+            { x: to.x + Math.floor(to.width / 2), y: to.y + Math.floor(to.height / 2) },
+            random() < 0.5
+          );
+        }
+
+                removeSingleCellNooks(playable, startRoom);
+
+        return {
+          number: levelNumber,
+          name: 'Комнаты и коридоры',
+          type: 'rooms',
+          width,
+          height,
+                    target: levelNumber + 4,
+          playable,
+                    spawn: {
+                      room: { x: startRoom.x, y: startRoom.y, width: startRoom.width, height: startRoom.height },
+                      position: { x: startRoom.x + 2, y: startRoom.y + Math.floor(startRoom.height / 2) },
+                      direction: 'right'
+                    }
+        };
+      }
 
       function isPlayable(position) {
         if (position.x < 0 || position.x >= columns || position.y < 0 || position.y >= rows) return false;
-        if (level.type === 'rectangle') return true;
-        const centerX = (columns - 1) / 2;
-        const centerY = (rows - 1) / 2;
-        const radius = Math.min(columns, rows) / 2;
-        return Math.abs(position.x - centerX) + Math.abs(position.y - centerY) <= radius;
+        return level.playable.has(position.x + ',' + position.y);
       }
 
-      function configureLevel() {
-        level = levels[levelIndex % levels.length];
+            function configureLevel() {
+        level = generateLevel(levelIndex + 1);
         columns = level.width;
         rows = level.height;
         canvas.width = columns * size;
@@ -298,6 +475,7 @@
         boardWrap.style.aspectRatio = columns + ' / ' + rows;
         boardWrap.style.setProperty('--board-ratio', columns / rows);
         levelElement.textContent = level.number + ' · ' + level.name;
+        progressElement.textContent = levelScore + ' / ' + level.target;
       }
 
       function randomApple() {
@@ -337,8 +515,9 @@
       }
 
                   function endGame(text) {
-        running = false;
+                running = false;
         gameOver = true;
+        awaitingLevel = false;
         coyoteActive = false;
         coyotePaused = false;
         clearInterval(timer);
@@ -350,7 +529,19 @@
         restartButton.focus();
       }
 
-            function pauseGame() {
+      function showLevelComplete() {
+        running = false;
+        awaitingLevel = true;
+        clearInterval(timer);
+        messageText.textContent = 'Уровень ' + level.number + ' пройден. Счёт: ' + score;
+        resumeButton.textContent = 'Далее';
+        resumeButton.hidden = false;
+        restartButton.hidden = true;
+        message.hidden = false;
+        resumeButton.focus();
+      }
+
+      function pauseGame() {
         if (gameOver || (!running && !coyoteActive)) return;
         coyotePaused = coyoteActive;
         coyoteActive = false;
@@ -358,6 +549,7 @@
         clearInterval(timer);
         clearTimeout(coyoteTimer);
         messageText.textContent = 'Пауза';
+        resumeButton.textContent = 'Продолжить';
         resumeButton.hidden = false;
         restartButton.hidden = true;
         message.hidden = false;
@@ -365,8 +557,16 @@
         pauseButton.setAttribute('aria-label', 'Продолжить игру');
       }
 
-            function resumeGame() {
+                  function resumeGame() {
         if (running || gameOver) return;
+        if (awaitingLevel) {
+          awaitingLevel = false;
+          startLevel();
+          running = true;
+          message.hidden = true;
+          timer = setInterval(tick, speed);
+          return;
+        }
                 if (coyotePaused) {
           coyotePaused = false;
           message.hidden = true;
@@ -418,10 +618,11 @@
                 if (newHead.x === apple.x && newHead.y === apple.y) {
           score += 1;
           levelScore += 1;
-          scoreElement.textContent = score;
+                    scoreElement.textContent = score;
+          progressElement.textContent = levelScore + ' / ' + level.target;
           if (levelScore >= level.target) {
             levelIndex += 1;
-            startLevel();
+            showLevelComplete();
             return;
           }
           apple = randomApple();
@@ -454,18 +655,19 @@
         if (canTurn(plannedDirection, newDirection)) queuedDirections.push(newDirection);
       }
 
-                  function startLevel() {
+                              function startLevel() {
         configureLevel();
-        const centerX = Math.floor(columns / 2);
-        const centerY = Math.floor(rows / 2);
+        const start = level.spawn.position;
+        const startVector = vectors[level.spawn.direction];
         snake = [
-          { x: centerX, y: centerY },
-          { x: centerX - 1, y: centerY },
-          { x: centerX - 2, y: centerY }
+          start,
+          { x: start.x - startVector.x, y: start.y - startVector.y },
+          { x: start.x - startVector.x * 2, y: start.y - startVector.y * 2 }
         ];
-        direction = 'right';
+        direction = level.spawn.direction;
         queuedDirections = [];
         levelScore = 0;
+        progressElement.textContent = levelScore + ' / ' + level.target;
         apple = randomApple();
         draw();
       }
@@ -473,8 +675,9 @@
       function startGame() {
         clearInterval(timer);
         clearTimeout(coyoteTimer);
-        levelIndex = 0;
+                levelIndex = 0;
         score = 0;
+        awaitingLevel = false;
         startLevel();
         running = true;
         gameOver = false;
@@ -488,8 +691,9 @@
       }
 
             document.addEventListener('keydown', event => {
-                if (event.code === 'Escape') {
+                        if (event.code === 'Escape') {
           event.preventDefault();
+          if (awaitingLevel) return;
           if (running || coyoteActive) pauseGame();
           else resumeGame();
           return;
@@ -506,6 +710,7 @@
         });
       });
                         pauseButton.addEventListener('click', () => {
+        if (awaitingLevel) return;
         if (running || coyoteActive) pauseGame();
         else resumeGame();
       });
